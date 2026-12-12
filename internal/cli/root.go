@@ -150,7 +150,10 @@ func (a *appState) ensureTranscriptionReady(ctx context.Context) error {
 	return nil
 }
 
-func (a *appState) runDefault(ctx context.Context) error {
+func (a *appState) recordTranscript(ctx context.Context) (string, error) {
+	ctx, stop := interruptContext(ctx)
+	defer stop()
+
 	preflightFn := a.preflightFn
 	if preflightFn == nil {
 		preflightFn = a.ensureTranscriptionReady
@@ -166,18 +169,23 @@ func (a *appState) runDefault(ctx context.Context) error {
 		transcribeFn = a.transcribeAudio
 	}
 
-	copyFn := a.copyFn
-	if copyFn == nil {
-		copyFn = clipboard.CopyText
-	}
-
 	if err := preflightFn(ctx); err != nil {
-		return err
+		return "", err
 	}
 
-	audioPath, err := recordFn(ctx, recordOptions{duration: a.duration, input: a.input, format: a.inputFormat})
+	dir, err := os.MkdirTemp("", "voxclip-recording-*")
 	if err != nil {
-		return err
+		return "", fmt.Errorf("create recording directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	audioPath, err := recordFn(ctx, recordOptions{
+		duration: a.duration,
+		input:    a.input,
+		format:   a.inputFormat,
+		output:   filepath.Join(dir, "recording.wav"),
+	})
+	if err != nil {
+		return "", err
 	}
 	defer func() {
 		if err := os.Remove(audioPath); err != nil {
@@ -186,17 +194,26 @@ func (a *appState) runDefault(ctx context.Context) error {
 	}()
 
 	transcript, skipped, err := a.silenceGateTranscript(audioPath)
+	if err == nil && !skipped {
+		transcript, err = transcribeFn(ctx, audioPath)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	return transcript, err
+}
+
+func (a *appState) runDefault(ctx context.Context) error {
+	transcript, err := a.recordTranscript(ctx)
 	if err != nil {
 		return err
 	}
-	if !skipped {
-		transcript, err = transcribeFn(ctx, audioPath)
-		if err != nil {
-			return err
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-
-	fmt.Fprintln(a.outWriter(), transcript)
+	if _, err := fmt.Fprintln(a.outWriter(), transcript); err != nil {
+		return fmt.Errorf("write transcript: %w", err)
+	}
 	if isBlankTranscript(transcript) {
 		a.log().Warn(noSpeechHint())
 		if !a.copyEmpty {
@@ -204,21 +221,19 @@ func (a *appState) runDefault(ctx context.Context) error {
 		}
 	}
 
-	clipText := transcript
-	if a.copyNewline {
-		clipText += "\n"
-	}
-
-	if err := copyFn(ctx, clipText); err != nil {
-		if errors.Is(err, clipboard.ErrUnavailable) {
-			a.log().Warn("clipboard tool unavailable; transcript left on stdout")
-			return nil
-		}
+	err = a.copyTranscript(ctx, transcript)
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case errors.Is(err, context.Canceled):
+		return err
+	case errors.Is(err, clipboard.ErrUnavailable):
+		a.log().Warn("clipboard tool unavailable; transcript left on stdout")
+	case err != nil:
 		a.log().Warn("failed to copy transcript to clipboard; transcript left on stdout", zap.Error(err))
-		return nil
+	default:
+		a.log().Info("transcript copied to clipboard")
 	}
-
-	a.log().Info("transcript copied to clipboard")
 	return nil
 }
 

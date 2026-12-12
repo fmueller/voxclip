@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -15,6 +16,42 @@ import (
 )
 
 func noopPreflight(_ context.Context) error { return nil }
+
+func TestDefaultFlowPreservesRecordingFromSameSecond(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses a fake PipeWire recorder")
+	}
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dir)
+	t.Setenv("PATH", dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pw-record"), []byte("#!/bin/sh\nfor path do :; done; echo audio > \"$path\"\n"), 0o700))
+	now := time.Now()
+	app := &appState{
+		now:         func() time.Time { return now },
+		duration:    time.Minute,
+		preflightFn: noopPreflight,
+		transcribeFn: func(context.Context, string) (string, error) {
+			return "", errors.New("transcription failed")
+		},
+	}
+	saved, err := app.recordAudio(t.Context(), recordOptions{duration: time.Minute})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(saved, []byte("keep me"), 0o600))
+	require.ErrorContains(t, app.runDefault(t.Context()), "transcription failed")
+	content, err := os.ReadFile(saved)
+	require.NoError(t, err)
+	require.Equal(t, "keep me", string(content))
+
+	require.NoError(t, os.Chmod(saved, 0o600))
+	_, err = app.recordAudio(t.Context(), recordOptions{duration: time.Minute, output: saved})
+	require.NoError(t, err)
+	info, err := os.Stat(saved)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	content, err = os.ReadFile(saved)
+	require.NoError(t, err)
+	require.Equal(t, "audio\n", string(content))
+}
 
 func TestRunDefaultFlowSuccess(t *testing.T) {
 	var order []string

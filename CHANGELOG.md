@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Ctrl+C, Ctrl+Z, SIGTERM and SIGHUP now cancel active backends and trigger temporary file cleanup. The default flow no longer overwrites recordings saved in the same second.
+- Failed transcriptions no longer leave partial text on disk or echo Whisper output in errors. Voxclip now reports `xclip` failures instead of claiming the copy succeeded.
 - `examples/vpaste-toggle.sh` no longer exits on first run under `/bin/sh` with `set -e` when the PID file is absent.
 
 ### Changed

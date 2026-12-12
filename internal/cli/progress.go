@@ -21,6 +21,7 @@ func startSpinner(w io.Writer, enabled bool, description string) stopFunc {
 		progressbar.OptionSetDescription(description),
 		progressbar.OptionSetWriter(w),
 		progressbar.OptionSpinnerType(14),
+		progressbar.OptionSetSpinnerChangeInterval(0),
 		progressbar.OptionThrottle(80*time.Millisecond),
 		progressbar.OptionShowCount(),
 		progressbar.OptionClearOnFinish(),

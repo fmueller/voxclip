@@ -28,12 +28,13 @@ func newTranscribeCmd(app *appState) *cobra.Command {
 				transcribeFn = app.transcribeAudio
 			}
 
-			copyFn := app.copyFn
-			if copyFn == nil {
-				copyFn = clipboard.CopyText
+			ctx, stop := interruptContext(cmd.Context())
+			transcript, err := transcribeFn(ctx, args[0])
+			ctxErr := ctx.Err()
+			stop()
+			if ctxErr != nil {
+				return ctxErr
 			}
-
-			transcript, err := transcribeFn(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
@@ -47,12 +48,7 @@ func newTranscribeCmd(app *appState) *cobra.Command {
 					return nil
 				}
 
-				clipText := transcript
-				if app.copyNewline {
-					clipText += "\n"
-				}
-
-				if err := copyFn(cmd.Context(), clipText); err != nil {
+				if err := app.copyTranscript(cmd.Context(), transcript); err != nil {
 					return err
 				}
 				app.log().Info("transcript copied to clipboard")
@@ -68,6 +64,23 @@ func newTranscribeCmd(app *appState) *cobra.Command {
 	bindCopyAndSilenceFlags(cmd, app)
 	cmd.Flags().BoolVar(&copyToClipboard, "copy", false, "Copy transcript to clipboard")
 	return cmd
+}
+
+func (a *appState) copyTranscript(ctx context.Context, transcript string) error {
+	ctx, stop := interruptContext(ctx)
+	defer stop()
+	if a.copyNewline {
+		transcript += "\n"
+	}
+	copyFn := a.copyFn
+	if copyFn == nil {
+		copyFn = clipboard.CopyText
+	}
+	err := copyFn(ctx, transcript)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return err
 }
 
 func (a *appState) transcribeAudio(ctx context.Context, audioPath string) (string, error) {

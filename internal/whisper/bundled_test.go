@@ -10,6 +10,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFailedTranscriptionDiscardsPartialText(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	engine := filepath.Join(dir, "whisper")
+	t.Setenv("VOXCLIP_WHISPER_PATH", engine)
+	require.NoError(t, os.WriteFile(engine, []byte(`#!/bin/sh
+while [ "$1" != -of ]; do shift; done
+echo private > "$2.txt"
+echo private >&2
+exit 17
+`), 0o700))
+	b, err := NewBundledEngine(nil)
+	require.NoError(t, err)
+	text, err := b.Transcribe(t.Context(), TranscriptionRequest{AudioPath: "audio.wav", ModelPath: "model.bin"})
+	require.ErrorContains(t, err, "exit status 17")
+	require.Empty(t, text)
+	entries, readErr := os.ReadDir(dir)
+	require.NoError(t, readErr)
+	require.Len(t, entries, 1, "only the fake engine should remain")
+	require.NotContains(t, err.Error(), "private")
+}
+
 func TestResolveBundledEnginePathFindsLibexecSibling(t *testing.T) {
 	t.Parallel()
 

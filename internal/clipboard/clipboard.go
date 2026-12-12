@@ -4,19 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/fmueller/voxclip/internal/process"
 )
 
 var ErrUnavailable = errors.New("no clipboard command available")
 
 type commandSpec struct {
-	name      string
-	args      []string
-	asyncFire bool
+	name string
+	args []string
 }
 
 func CopyText(ctx context.Context, value string) error {
@@ -32,18 +32,26 @@ func CopyText(ctx context.Context, value string) error {
 	copyCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 
-	if cmdSpec.asyncFire {
-		return copyWithDetachedCommand(cmdSpec, value)
-	}
-
 	cmd := exec.CommandContext(copyCtx, cmdSpec.name, cmdSpec.args...)
-	cmd.Stdin = strings.NewReader(value)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
+	process.Isolate(cmd)
+	cmd.WaitDelay = time.Second
+	input := strings.NewReader(value)
+	cmd.Stdin = input
 
-	if runErr := cmd.Run(); runErr != nil {
-		if errors.Is(copyCtx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("copy to clipboard timed out: %w", copyCtx.Err())
+	runErr := cmd.Run()
+	// os/exec can suppress EPIPE when the command exits successfully.
+	if runErr == nil && input.Len() != 0 {
+		runErr = errors.New("clipboard command closed stdin before receiving the full transcript")
+	}
+	if runErr != nil {
+		if cmd.Process != nil {
+			_ = process.Kill(cmd)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := copyCtx.Err(); errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("copy to clipboard timed out: %w", err)
 		}
 		return fmt.Errorf("copy to clipboard: %w", runErr)
 	}
@@ -64,38 +72,8 @@ func detectCommand() (commandSpec, error) {
 	}
 
 	if _, err := exec.LookPath("xclip"); err == nil {
-		return commandSpec{name: "xclip", args: []string{"-selection", "clipboard", "-in", "-silent"}, asyncFire: true}, nil
+		return commandSpec{name: "xclip", args: []string{"-selection", "clipboard", "-in", "-silent"}}, nil
 	}
 
 	return commandSpec{}, ErrUnavailable
-}
-
-func copyWithDetachedCommand(spec commandSpec, value string) error {
-	cmd := exec.Command(spec.name, spec.args...)
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("open clipboard stdin: %w", err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		return fmt.Errorf("start clipboard command: %w", err)
-	}
-
-	if _, err := io.WriteString(stdin, value); err != nil {
-		_ = stdin.Close()
-		_ = cmd.Process.Kill()
-		return fmt.Errorf("write clipboard data: %w", err)
-	}
-
-	if err := stdin.Close(); err != nil {
-		_ = cmd.Process.Kill()
-		return fmt.Errorf("close clipboard stdin: %w", err)
-	}
-
-	_ = cmd.Process.Release()
-	return nil
 }

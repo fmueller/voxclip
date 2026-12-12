@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fmueller/voxclip/internal/process"
 	"go.uber.org/zap"
 )
 
@@ -84,8 +85,12 @@ func (b *BundledEngine) Transcribe(ctx context.Context, req TranscriptionRequest
 		return "", fmt.Errorf("bundled whisper engine missing or not executable: %w", err)
 	}
 
-	outBase := filepath.Join(os.TempDir(), fmt.Sprintf("voxclip-%d", time.Now().UnixNano()))
-	txtOut := outBase + ".txt"
+	dir, err := os.MkdirTemp("", "voxclip-whisper-*")
+	if err != nil {
+		return "", fmt.Errorf("create whisper output directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	outBase := filepath.Join(dir, "transcript")
 
 	args := []string{"-m", req.ModelPath, "-f", req.AudioPath, "-nt", "-otxt", "-of", outBase}
 	lang := strings.TrimSpace(req.Language)
@@ -94,37 +99,37 @@ func (b *BundledEngine) Transcribe(ctx context.Context, req TranscriptionRequest
 	}
 
 	cmd := exec.CommandContext(ctx, b.Executable, args...)
+	process.Isolate(cmd)
+	cmd.WaitDelay = time.Second
 	var stderr bytes.Buffer
-	cmd.Stdout = ioDiscard{}
 	cmd.Stderr = &stderr
 
 	b.Logger.Debug("running whisper engine", zap.String("engine", b.Executable), zap.Strings("args", args))
 	if err := cmd.Run(); err != nil {
+		if cmd.Process != nil {
+			_ = process.Kill(cmd)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
 		errText := strings.TrimSpace(stderr.String())
 		if isMissingSharedLibraryError(errText) {
-			return "", fmt.Errorf("bundled whisper engine at %s is missing required shared libraries (%s); reinstall Voxclip from an official release or rebuild whisper-cli with BUILD_SHARED_LIBS=OFF", b.Executable, errText)
+			return "", fmt.Errorf("bundled whisper engine at %s is missing required shared libraries; reinstall Voxclip from an official release or rebuild whisper-cli with BUILD_SHARED_LIBS=OFF", b.Executable)
 		}
 		if isIllegalInstructionError(errText) || isIllegalInstructionError(err.Error()) {
 			return "", fmt.Errorf("bundled whisper engine crashed with an illegal CPU instruction; " +
 				"your CPU may lack required instruction set extensions; " +
 				"set VOXCLIP_WHISPER_PATH to a whisper-cli binary built for your CPU")
 		}
-		return "", fmt.Errorf("whisper transcribe failed: %w (%s)", err, errText)
+		return "", fmt.Errorf("whisper transcribe failed: %w", err)
 	}
 
-	defer os.Remove(txtOut)
-	content, err := os.ReadFile(txtOut)
+	content, err := os.ReadFile(outBase + ".txt")
 	if err != nil {
 		return "", fmt.Errorf("read whisper output: %w", err)
 	}
 
 	return strings.TrimSpace(string(content)), nil
-}
-
-type ioDiscard struct{}
-
-func (ioDiscard) Write(p []byte) (int, error) {
-	return len(p), nil
 }
 
 func engineBinaryName() string {

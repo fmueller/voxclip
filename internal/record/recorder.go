@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/fmueller/voxclip/internal/process"
 	"go.uber.org/zap"
 	"golang.org/x/term"
 )
@@ -104,12 +105,18 @@ func recordWithFallback(ctx context.Context, backends []Backend, preferred strin
 
 	var errs []error
 	for _, backend := range orderedBackends {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if !backend.Available() {
 			errs = append(errs, fmt.Errorf("%s: backend is not available", backend.Name()))
 			continue
 		}
 
 		err := backend.Record(ctx, cfg)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		if err == nil {
 			return backend.Name(), nil
 		}
@@ -178,7 +185,7 @@ func removePartialRecording(path string) error {
 	return err
 }
 
-func WaitForEnter(in io.Reader, out io.Writer, message string) error {
+func WaitForEnter(ctx context.Context, in io.Reader, out io.Writer, message string) error {
 	if !term.IsTerminal(int(os.Stdin.Fd())) {
 		return ErrInteractiveRequiresTTY
 	}
@@ -189,176 +196,91 @@ func WaitForEnter(in io.Reader, out io.Writer, message string) error {
 		}
 	}
 
-	reader := bufio.NewReader(in)
-	_, err := reader.ReadString('\n')
-	return err
+	done := make(chan error, 1)
+	go func() {
+		_, err := bufio.NewReader(in).ReadString('\n')
+		done <- err
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		return err
+	}
 }
 
 func runInteractiveCommand(ctx context.Context, cmd *exec.Cmd, logger *zap.Logger, stopMessage string) error {
-	if logger == nil {
-		logger = zap.NewNop()
-	}
-
+	process.Isolate(cmd)
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	defer process.Kill(cmd)
 
-	if err := WaitForEnter(os.Stdin, os.Stderr, stopMessage); err != nil {
-		_ = cmd.Process.Signal(os.Interrupt)
+	if err := WaitForEnter(ctx, os.Stdin, os.Stderr, stopMessage); err != nil {
+		_ = process.Kill(cmd)
 		_ = cmd.Wait()
 		return err
 	}
 
-	stopSignalSent := cmd.Process.Signal(os.Interrupt) == nil
+	sent := signalInterrupt(cmd.Process)
 	err := cmd.Wait()
-	if err == nil {
-		return nil
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-
-	if stopSignalSent {
-		logger.Debug("recording process exited after stop signal", zap.Error(err))
-		return nil
-	}
-
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
-			if status.Signaled() {
-				logger.Debug("recording process stopped by signal", zap.String("signal", status.Signal().String()))
-				return nil
-			}
-		}
-	}
-
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-		return err
-	}
+	return stopResult(err, sent, logger)
 }
 
 func runTimedCommand(ctx context.Context, cmd *exec.Cmd, duration time.Duration, logger *zap.Logger) error {
-	if duration <= 0 {
-		return cmd.Run()
-	}
-
-	if logger == nil {
-		logger = zap.NewNop()
-	}
-
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	timer := time.NewTimer(duration)
-	defer timer.Stop()
-
-	for {
-		select {
-		case err := <-done:
-			return err
-		case <-timer.C:
-			stopSignalSent := signalInterrupt(cmd.Process)
-			err, exited := waitForDone(done, timedStopGracePeriod)
-			if !exited {
-				logger.Debug("recording process did not exit after timed stop signal; killing")
-				_ = cmd.Process.Kill()
-				err = <-done
-			}
-
-			if err == nil {
-				return nil
-			}
-
-			if stopSignalSent {
-				logger.Debug("recording process exited after timed stop signal", zap.Error(err))
-				return nil
-			}
-
-			var exitErr *exec.ExitError
-			if errors.As(err, &exitErr) {
-				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok {
-					if status.Signaled() {
-						logger.Debug("recording process stopped by signal", zap.String("signal", status.Signal().String()))
-						return nil
-					}
-				}
-			}
-
-			return err
-		case <-ctx.Done():
-			_ = signalInterrupt(cmd.Process)
-			if _, exited := waitForDone(done, timedStopGracePeriod); !exited {
-				logger.Debug("recording process did not exit after context cancellation; killing")
-				_ = cmd.Process.Kill()
-				<-done
-			}
-			return ctx.Err()
-		}
-	}
+	return runSignalStopCommand(ctx, cmd, nil, duration, logger)
 }
 
 func runSignalStopCommand(ctx context.Context, cmd *exec.Cmd, stopCh <-chan struct{}, duration time.Duration, logger *zap.Logger) error {
+	process.Isolate(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	defer process.Kill(cmd)
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	var timerCh <-chan time.Time
+	if duration > 0 {
+		timerCh = time.After(duration)
+	}
+
+	select {
+	case err := <-done:
+		return err
+	case <-stopCh:
+	case <-timerCh:
+	case <-ctx.Done():
+		_ = process.Kill(cmd)
+		<-done
+		return ctx.Err()
+	}
+	return shutdownProcess(cmd, done, logger)
+}
+
+func shutdownProcess(cmd *exec.Cmd, done <-chan error, logger *zap.Logger) error {
+	stopSignalSent := signalInterrupt(cmd.Process)
+	err, exited := waitForDone(done, timedStopGracePeriod)
+	if !exited {
+		_ = process.Kill(cmd)
+		err = <-done
+	}
+	return stopResult(err, stopSignalSent, logger)
+}
+
+func stopResult(err error, stopSignalSent bool, logger *zap.Logger) error {
+	if err == nil {
+		return nil
+	}
 	if logger == nil {
 		logger = zap.NewNop()
 	}
 
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		done <- cmd.Wait()
-	}()
-
-	var timerCh <-chan time.Time
-	if duration > 0 {
-		t := time.NewTimer(duration)
-		defer t.Stop()
-		timerCh = t.C
-	}
-
-	for {
-		select {
-		case err := <-done:
-			return err
-		case <-stopCh:
-			return shutdownProcess(cmd, done, true, logger)
-		case <-timerCh:
-			return shutdownProcess(cmd, done, true, logger)
-		case <-ctx.Done():
-			_ = signalInterrupt(cmd.Process)
-			if _, exited := waitForDone(done, timedStopGracePeriod); !exited {
-				logger.Debug("recording process did not exit after context cancellation; killing")
-				_ = cmd.Process.Kill()
-				<-done
-			}
-			return ctx.Err()
-		}
-	}
-}
-
-func shutdownProcess(cmd *exec.Cmd, done <-chan error, expectStop bool, logger *zap.Logger) error {
-	stopSignalSent := signalInterrupt(cmd.Process)
-	err, exited := waitForDone(done, timedStopGracePeriod)
-	if !exited {
-		logger.Debug("recording process did not exit after stop signal; killing")
-		_ = cmd.Process.Kill()
-		err = <-done
-	}
-
-	if err == nil {
-		return nil
-	}
-
-	if stopSignalSent && expectStop {
+	if stopSignalSent {
 		logger.Debug("recording process exited after stop signal", zap.Error(err))
 		return nil
 	}

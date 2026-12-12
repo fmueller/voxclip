@@ -100,6 +100,12 @@ voxclip
 - `voxclip` runs the default flow: record -> transcribe -> copy.
 - Expected result: transcript prints in the terminal and is copied to your clipboard.
 
+The default flow uses a private temporary directory and cleans it up before printing the transcript. Use `voxclip record` to keep a WAV file. With `--pid-file`, SIGUSR1 stops recording and lets the default flow continue to transcription.
+
+During recording, transcription or copying, Ctrl+C, Ctrl+Z, SIGTERM and SIGHUP cancel the run. Ctrl+Z cancels rather than suspends so the recorder cannot keep capturing audio in the background. A forced kill (SIGKILL) prevents cleanup.
+
+If the clipboard tool refuses the copy, the default flow warns and leaves the transcript on stdout. Use `voxclip transcribe <audio-file> --copy` when a copy failure should return a nonzero exit status.
+
 ## Commands
 
 - `voxclip` run the default flow (record -> transcribe -> copy)

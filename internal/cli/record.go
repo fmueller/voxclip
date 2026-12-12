@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/fmueller/voxclip/internal/record"
@@ -27,7 +28,9 @@ func newRecordCmd(app *appState) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opts.input = app.input
 			opts.format = app.inputFormat
-			path, err := app.recordAudio(cmd.Context(), *opts)
+			ctx, stop := interruptContext(cmd.Context())
+			path, err := app.recordAudio(ctx, *opts)
+			stop()
 			if err != nil {
 				return err
 			}
@@ -59,7 +62,7 @@ func (a *appState) recordAudio(ctx context.Context, opts recordOptions) (string,
 	}
 
 	if interactive && !a.immediate {
-		if err := record.WaitForEnter(os.Stdin, os.Stderr, "Press Enter to start recording."); err != nil {
+		if err := record.WaitForEnter(ctx, os.Stdin, os.Stderr, "Press Enter to start recording."); err != nil {
 			return "", err
 		}
 	}
@@ -89,6 +92,25 @@ func (a *appState) recordAudio(ctx context.Context, opts recordOptions) (string,
 		recConfig.InteractiveMessage = "Press Enter to stop recording."
 	}
 
+	// A failed backend can remove its output even if it never opened the file.
+	previous, err := os.Stat(outPath)
+	if err != nil && !os.IsNotExist(err) {
+		return "", fmt.Errorf("check recording output: %w", err)
+	}
+	var replacement string
+	if previous != nil && previous.Mode().IsRegular() {
+		replacement, err = filepath.EvalSymlinks(outPath)
+		if err != nil {
+			return "", fmt.Errorf("resolve recording output: %w", err)
+		}
+		dir, err := os.MkdirTemp(filepath.Dir(replacement), ".voxclip-*")
+		if err != nil {
+			return "", fmt.Errorf("prepare recording replacement: %w", err)
+		}
+		defer os.RemoveAll(dir)
+		recConfig.OutputPath = filepath.Join(dir, filepath.Base(outPath))
+	}
+
 	if a.pidFile != "" {
 		stopCh := make(chan struct{})
 		cleanup := registerStopSignal(stopCh, a.log())
@@ -106,6 +128,14 @@ func (a *appState) recordAudio(ctx context.Context, opts recordOptions) (string,
 	stopProgress()
 	if err != nil {
 		return "", err
+	}
+	if replacement != "" {
+		if err := os.Chmod(recConfig.OutputPath, previous.Mode().Perm()); err != nil {
+			return "", fmt.Errorf("preserve recording permissions: %w", err)
+		}
+		if err := os.Rename(recConfig.OutputPath, replacement); err != nil {
+			return "", fmt.Errorf("replace recording: %w", err)
+		}
 	}
 
 	a.log().Info("recording finished", zap.String("backend", backendName), zap.String("path", outPath))
